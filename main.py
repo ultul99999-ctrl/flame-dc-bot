@@ -1,12 +1,14 @@
 """
 火焰 DC 機器人（火焰出品）
-功能：防詐、迎賓、身分組、定時公告、抽獎（含定時/語音房/推廣）、推廣系統、上傳載點、私人語音房、人數頻道、機器人檢查、開版試用 15 天。
+功能：防詐、迎賓、身分組、定時公告、抽獎、推廣、載點、私人語音房、人數頻道、等級經驗、簽到商店、工單、自動刪廣告髒話、投票、遊戲組隊、開播通知、警告踢人紀錄、開版試用 15 天。
 
 金鑰只從環境變數 / .env 讀取，程式碼裡不要寫真金鑰。
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import random
@@ -38,7 +40,7 @@ BRAND = "火焰出品"
 COLOR = discord.Color.from_rgb(0xE8, 0x6B, 0x1E)  # 火焰橘
 
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
-ACTIVATION_CODE = os.getenv("ACTIVATION_CODE", "").strip()
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip() or os.getenv("ACTIVATION_CODE", "").strip()  # 管理金鑰（舊名相容），只保護序號API，不再是共用開版碼
 URLHAUS_AUTH_KEY = os.getenv("URLHAUS_AUTH_KEY", "").strip()
 TEST_GUILD_ID = os.getenv("TEST_GUILD_ID", "").strip()
 
@@ -128,6 +130,16 @@ def init_db() -> None:
                 trial_reminded_date TEXT,
                 expired_notified INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS activation_serials (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code_hash TEXT NOT NULL UNIQUE,
+                code_hint TEXT NOT NULL,
+                note TEXT,
+                created_at TEXT NOT NULL,
+                used_guild_id INTEGER,
+                used_at TEXT,
+                revoked INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS announcements (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 guild_id INTEGER NOT NULL,
@@ -178,6 +190,48 @@ def init_db() -> None:
                 duration_minutes INTEGER NOT NULL, start_at TEXT NOT NULL,
                 required_role_id INTEGER, serial_prize TEXT, host_id INTEGER NOT NULL,
                 started INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS user_levels (
+                guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, xp INTEGER NOT NULL DEFAULT 0,
+                last_xp_at TEXT, PRIMARY KEY(guild_id,user_id));
+            CREATE TABLE IF NOT EXISTS level_roles (
+                guild_id INTEGER NOT NULL, level INTEGER NOT NULL, role_id INTEGER NOT NULL,
+                PRIMARY KEY(guild_id,level));
+            CREATE TABLE IF NOT EXISTS user_wallets (
+                guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, coins INTEGER NOT NULL DEFAULT 0,
+                last_checkin TEXT, streak INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(guild_id,user_id));
+            CREATE TABLE IF NOT EXISTS shop_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, name TEXT NOT NULL,
+                price INTEGER NOT NULL, description TEXT NOT NULL DEFAULT '', role_id INTEGER,
+                enabled INTEGER NOT NULL DEFAULT 1);
+            CREATE TABLE IF NOT EXISTS shop_purchases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                item_id INTEGER NOT NULL, price INTEGER NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS tickets (
+                channel_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                closed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS bad_words (
+                guild_id INTEGER NOT NULL, word TEXT NOT NULL, PRIMARY KEY(guild_id,word));
+            CREATE TABLE IF NOT EXISTS polls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+                message_id INTEGER, question TEXT NOT NULL, options TEXT NOT NULL, ends_at TEXT,
+                ended INTEGER NOT NULL DEFAULT 0, creator_id INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS poll_votes (
+                poll_id INTEGER NOT NULL, user_id INTEGER NOT NULL, choice INTEGER NOT NULL,
+                PRIMARY KEY(poll_id,user_id));
+            CREATE TABLE IF NOT EXISTS parties (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+                message_id INTEGER, game TEXT NOT NULL, need INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '',
+                host_id INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS party_members (
+                party_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(party_id,user_id));
+            CREATE TABLE IF NOT EXISTS stream_subs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, platform TEXT NOT NULL,
+                account TEXT NOT NULL, notify_channel_id INTEGER NOT NULL, last_id TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1, UNIQUE(guild_id,platform,account));
+            CREATE TABLE IF NOT EXISTS mod_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                moderator_id INTEGER NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL);
             """
         )
         # 舊資料庫升級：補新欄位（已存在就跳過）
@@ -185,7 +239,10 @@ def init_db() -> None:
             cols=[r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
             if col not in cols: conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
         for col,decl in [("member_count_channel_id","INTEGER"),("member_count_template","TEXT"),
-                         ("voice_lobby_id","INTEGER"),("voice_category_id","INTEGER")]:
+                         ("voice_lobby_id","INTEGER"),("voice_category_id","INTEGER"),
+                         ("level_enabled","INTEGER NOT NULL DEFAULT 1"),
+                         ("automod_enabled","INTEGER NOT NULL DEFAULT 1"),
+                         ("ticket_category_id","INTEGER"),("ticket_staff_role_id","INTEGER")]:
             add_col("guilds",col,decl)
         for col,decl in [("kind","TEXT NOT NULL DEFAULT 'button'"),("required_role_id","INTEGER"),
                          ("voice_channel_id","INTEGER"),("promo_task_id","INTEGER"),("serial_prize","TEXT")]:
@@ -218,6 +275,47 @@ def update_guild(guild_id: int, **fields) -> None:
             (*fields.values(), guild_id),
         )
 
+
+
+# ---------------------------------------------------------------- 一人一組序號
+def _serial_hash(code: str) -> str:
+    return hashlib.sha256(code.strip().upper().encode()).hexdigest()
+
+def generate_serials(count: int = 1, note: str = "") -> list[str]:
+    count=max(1,min(int(count),100)); codes=[]
+    alphabet="ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    with db() as conn:
+        while len(codes)<count:
+            raw="".join(secrets.choice(alphabet) for _ in range(16))
+            code="FLAME-"+"-".join(raw[i:i+4] for i in range(0,16,4))
+            try:
+                conn.execute("INSERT INTO activation_serials(code_hash,code_hint,note,created_at) VALUES(?,?,?,?)",
+                    (_serial_hash(code),code[-4:],note[:200],datetime.now(timezone.utc).isoformat()))
+                codes.append(code)
+            except sqlite3.IntegrityError:
+                continue
+    return codes
+
+def redeem_serial(code: str, guild_id: int) -> str:
+    """回傳 ok/used/revoked/notfound；原子更新避免同一組被兩伺服器用。"""
+    with db() as conn:
+        row=conn.execute("SELECT * FROM activation_serials WHERE code_hash=?",(_serial_hash(code),)).fetchone()
+        if row is None: return "notfound"
+        if row["revoked"]: return "revoked"
+        if row["used_guild_id"] is not None: return "used"
+        cur=conn.execute("UPDATE activation_serials SET used_guild_id=?,used_at=? WHERE id=? AND used_guild_id IS NULL AND revoked=0",
+            (guild_id,datetime.now(timezone.utc).isoformat(),row["id"]))
+        return "ok" if cur.rowcount==1 else "used"
+
+def list_serials(limit: int = 100) -> list[dict]:
+    with db() as conn:
+        rows=conn.execute("SELECT id,code_hint,note,created_at,used_guild_id,used_at,revoked FROM activation_serials ORDER BY id DESC LIMIT ?",(max(1,min(limit,500)),)).fetchall()
+    return [dict(r) for r in rows]
+
+def revoke_serial(serial_id: int) -> bool:
+    with db() as conn:
+        cur=conn.execute("UPDATE activation_serials SET revoked=1 WHERE id=? AND used_guild_id IS NULL",(serial_id,))
+    return cur.rowcount==1
 
 # ---------------------------------------------------------------- 試用 / 開版
 def trial_expiry(row: sqlite3.Row) -> datetime:
@@ -295,6 +393,65 @@ async def on_guild_join(guild: discord.Guild) -> None:
         )
 
 
+
+# ---------------------------------------------------------------- 等級 / 金幣 / 管理紀錄 helpers
+DEFAULT_BAD_WORDS=("幹你娘","操你媽","fuck you","傻逼")
+AD_KEYWORDS=("兼職賺錢","在家賺錢","加line領","加賴領","私訊領獎","免費領取","投資穩賺","代刷","賣號")
+INVITE_RE=re.compile(r"(discord\.gg|discord\.com/invite)/[A-Za-z0-9-]+",re.I)
+
+def level_of(xp:int)->int:
+    import math; return int(math.sqrt(max(0,xp)/100))
+def xp_for_level(level:int)->int: return 100*level*level
+
+def log_mod(guild_id,user_id,moderator_id,action,reason=""):
+    with db() as conn:
+        conn.execute("INSERT INTO mod_logs(guild_id,user_id,moderator_id,action,reason,created_at) VALUES(?,?,?,?,?,?)",
+            (guild_id,user_id,moderator_id,action,reason[:500],datetime.now(timezone.utc).isoformat()))
+
+def automod_reason(message)->str|None:
+    text=message.content or ""; low=text.lower()
+    with db() as conn:
+        words=[r["word"] for r in conn.execute("SELECT word FROM bad_words WHERE guild_id=?",(message.guild.id,))]
+    for w in list(DEFAULT_BAD_WORDS)+words:
+        if w and w.lower() in low: return f"髒話過濾：{w}"
+    if INVITE_RE.search(text): return "自動刪廣告：未經許可的 Discord 邀請連結"
+    if URL_RE.search(text) and any(k in low for k in AD_KEYWORDS): return "自動刪廣告：廣告關鍵字＋連結"
+    # 大量重複字元洗版
+    if len(text)>=30 and len(set(text.replace(" ","")) )<=3: return "自動管理：重複洗版"
+    return None
+
+async def grant_xp(message)->None:
+    row=ensure_guild(message.guild.id)
+    if not row["level_enabled"]: return
+    now=datetime.now(timezone.utc)
+    with db() as conn:
+        r=conn.execute("SELECT * FROM user_levels WHERE guild_id=? AND user_id=?",(message.guild.id,message.author.id)).fetchone()
+        if r and r["last_xp_at"]:
+            try:
+                if (now-datetime.fromisoformat(r["last_xp_at"])).total_seconds()<60: return
+            except ValueError: pass
+        old_xp=r["xp"] if r else 0; new_xp=old_xp+random.randint(15,25)
+        conn.execute("INSERT INTO user_levels(guild_id,user_id,xp,last_xp_at) VALUES(?,?,?,?) ON CONFLICT(guild_id,user_id) DO UPDATE SET xp=excluded.xp,last_xp_at=excluded.last_xp_at",
+            (message.guild.id,message.author.id,new_xp,now.isoformat()))
+        roles=conn.execute("SELECT * FROM level_roles WHERE guild_id=? AND level<=? ORDER BY level",(message.guild.id,level_of(new_xp))).fetchall()
+    old_lv,new_lv=level_of(old_xp),level_of(new_xp)
+    if new_lv>old_lv and isinstance(message.author,discord.Member):
+        gained=[]
+        for lr in roles:
+            role=message.guild.get_role(lr["role_id"])
+            if role and role not in message.author.roles:
+                try: await message.author.add_roles(role,reason=f"等級達到 Lv.{lr['level']}"); gained.append(role.name)
+                except discord.Forbidden: pass
+        try:
+            msg=await message.channel.send(f"🎉 {message.author.mention} 升級到 **Lv.{new_lv}**！"+(f" 獲得身分組：{'、'.join(gained)}" if gained else ""))
+            await msg.delete(delay=15)
+        except discord.HTTPException: pass
+
+def wallet_row(guild_id,user_id):
+    with db() as conn:
+        conn.execute("INSERT OR IGNORE INTO user_wallets(guild_id,user_id) VALUES(?,?)",(guild_id,user_id))
+        return conn.execute("SELECT * FROM user_wallets WHERE guild_id=? AND user_id=?",(guild_id,user_id)).fetchone()
+
 # ---------------------------------------------------------------- 防詐
 def domain_of(url: str) -> str:
     try:
@@ -358,24 +515,27 @@ async def on_message(message: discord.Message) -> None:
     if message.author.bot or message.guild is None:
         return
     row = ensure_guild(message.guild.id)
-    if not row["antiphish"] or not is_active(row):
+    if not is_active(row):
         return
-    # 管理員與有管理訊息權限的人不擋
     member = message.author
-    if isinstance(member, discord.Member) and (
+    is_mod = isinstance(member, discord.Member) and (
         member.guild_permissions.administrator
         or member.guild_permissions.manage_messages
-    ):
-        return
-
-    reason = local_phishing_reason(message.content)
+    )
+    reason = None
+    if not is_mod:
+        if row["automod_enabled"]:
+            reason = automod_reason(message)
+        if reason is None and row["antiphish"]:
+            reason = local_phishing_reason(message.content)
+            if reason is None:
+                for url in URL_RE.findall(message.content):
+                    if not is_whitelisted(domain_of(url)):
+                        reason = await urlhaus_reason(url)
+                        if reason:
+                            break
     if reason is None:
-        for url in URL_RE.findall(message.content):
-            if not is_whitelisted(domain_of(url)):
-                reason = await urlhaus_reason(url)
-                if reason:
-                    break
-    if reason is None:
+        await grant_xp(message)
         return
 
     try:
@@ -388,7 +548,7 @@ async def on_message(message: discord.Message) -> None:
     count = violation_counts[key]
 
     warn = await message.channel.send(
-        f"🛡️ {message.author.mention} 你的訊息含疑似詐騙／釣魚連結，已自動刪除。（第 {count} 次）"
+        f"🛡️ {message.author.mention} 你的訊息已自動刪除：{reason}。（第 {count} 次）"
     )
     await warn.delete(delay=10)
 
@@ -404,7 +564,8 @@ async def on_message(message: discord.Message) -> None:
     if row["log_channel_id"]:
         log_channel = message.guild.get_channel(row["log_channel_id"])
         if isinstance(log_channel, discord.TextChannel):
-            embed = discord.Embed(title="🛡️ 防詐攔截", color=COLOR)
+            log_mod(message.guild.id,message.author.id,bot.user.id if bot.user else 0,"自動刪除",reason)
+            embed = discord.Embed(title="🛡️ 自動管理攔截", color=COLOR)
             embed.add_field(name="成員", value=f"{message.author}（{message.author.id}）")
             embed.add_field(name="頻道", value=message.channel.mention)
             embed.add_field(name="原因", value=reason)
@@ -507,6 +668,56 @@ async def on_interaction(interaction: discord.Interaction) -> None:
             serial=f"{task['serial_prefix']}-"+"".join(secrets.choice(alphabet) for _ in range(4))+"-"+"".join(secrets.choice(alphabet) for _ in range(4))
             conn.execute("INSERT INTO promo_claims(task_id,user_id,serial,claimed_at) VALUES(?,?,?,?)",(task_id,interaction.user.id,serial,datetime.now(timezone.utc).isoformat()))
         await interaction.response.send_message(f"📣 推廣任務完成！你的序號：`{serial}`（請保存，不要公開）",ephemeral=True)
+    elif custom_id.startswith("flame_ticket:"):
+        if not await require_active(interaction): return
+        guild=interaction.guild; row=ensure_guild(guild.id)
+        with db() as conn:
+            old=conn.execute("SELECT * FROM tickets WHERE guild_id=? AND user_id=? AND closed=0",(guild.id,interaction.user.id)).fetchone()
+        if old and guild.get_channel(old["channel_id"]):
+            await interaction.response.send_message(f"你已有工單：<#{old['channel_id']}>",ephemeral=True); return
+        overwrites={guild.default_role:discord.PermissionOverwrite(view_channel=False),
+            interaction.user:discord.PermissionOverwrite(view_channel=True,send_messages=True),
+            guild.me:discord.PermissionOverwrite(view_channel=True,send_messages=True,manage_channels=True)}
+        if row["ticket_staff_role_id"]:
+            staff=guild.get_role(row["ticket_staff_role_id"])
+            if staff: overwrites[staff]=discord.PermissionOverwrite(view_channel=True,send_messages=True)
+        category=guild.get_channel(row["ticket_category_id"]) if row["ticket_category_id"] else None
+        try:
+            ch=await guild.create_text_channel(f"工單-{interaction.user.name}"[:90],category=category if isinstance(category,discord.CategoryChannel) else None,overwrites=overwrites,reason="火焰DC工單")
+        except discord.Forbidden:
+            await interaction.response.send_message("機器人缺管理頻道權限，開不了工單。",ephemeral=True); return
+        with db() as conn:
+            conn.execute("INSERT OR REPLACE INTO tickets(channel_id,guild_id,user_id,closed,created_at) VALUES(?,?,?,0,?)",(ch.id,guild.id,interaction.user.id,datetime.now(timezone.utc).isoformat()))
+        await ch.send(f"🎫 {interaction.user.mention} 工單已開啟，請說明問題。處理完管理員輸入 `/工單關閉`。")
+        await interaction.response.send_message(f"工單已開啟：{ch.mention}",ephemeral=True)
+    elif custom_id.startswith("flame_poll:"):
+        if not await require_active(interaction): return
+        _,pid,idx=custom_id.split(":"); pid=int(pid); idx=int(idx)
+        with db() as conn:
+            poll=conn.execute("SELECT * FROM polls WHERE id=? AND guild_id=?",(pid,interaction.guild.id)).fetchone()
+            if poll is None or poll["ended"]:
+                await interaction.response.send_message("這場投票已結束。",ephemeral=True); return
+            conn.execute("INSERT INTO poll_votes(poll_id,user_id,choice) VALUES(?,?,?) ON CONFLICT(poll_id,user_id) DO UPDATE SET choice=excluded.choice",(pid,interaction.user.id,idx))
+        await refresh_poll_message(pid)
+        await interaction.response.send_message("🗳️ 已投票，可再按其他選項改票。",ephemeral=True)
+    elif custom_id.startswith("flame_party:"):
+        if not await require_active(interaction): return
+        _,pid,act=custom_id.split(":"); pid=int(pid)
+        with db() as conn:
+            party=conn.execute("SELECT * FROM parties WHERE id=? AND guild_id=?",(pid,interaction.guild.id)).fetchone()
+            if party is None or party["ended"]:
+                await interaction.response.send_message("這團已結束。",ephemeral=True); return
+            if act=="join":
+                cnt=conn.execute("SELECT COUNT(*) c FROM party_members WHERE party_id=?",(pid,)).fetchone()["c"]
+                already=conn.execute("SELECT 1 FROM party_members WHERE party_id=? AND user_id=?",(pid,interaction.user.id)).fetchone()
+                if not already and cnt>=party["need"]:
+                    await interaction.response.send_message("這團已滿員。",ephemeral=True); return
+                conn.execute("INSERT OR IGNORE INTO party_members(party_id,user_id) VALUES(?,?)",(pid,interaction.user.id))
+                text="🎮 已加入組隊！"
+            else:
+                conn.execute("DELETE FROM party_members WHERE party_id=? AND user_id=?",(pid,interaction.user.id)); text="已退出組隊。"
+        await refresh_party_message(pid)
+        await interaction.response.send_message(text,ephemeral=True)
     elif custom_id.startswith("flame_giveaway:"):
         if not await require_active(interaction):
             return
@@ -551,7 +762,12 @@ async def help_cmd(interaction: discord.Interaction) -> None:
         "`/定時公告新增` `/定時公告列表` `/定時公告刪除`\n"
         "`/抽獎開始` `/定時抽獎新增` `/語音房抽獎` `/推廣抽獎開始` `/抽獎管理`\n"
         "`/推廣任務新增` `/推廣面板` `/上傳載點` `/載點列表`\n"
-        "`/私人語音設定` `/語音房鎖定` `/語音房改名` `/人數頻道設定` `/機器人檢查`\n\n"
+        "`/私人語音設定` `/語音房鎖定` `/語音房改名` `/人數頻道設定` `/機器人檢查`\n"
+        "`/等級身分組設定` `/工單設定` `/工單面板` `/自動管理開關` `/髒話新增`\n"
+        "`/商店新增` `/開播通知設定` `/警告` `/踢出` `/警告紀錄`\n\n"
+        "**成員常用**\n"
+        "`/等級查詢` `/等級排行` `/簽到` `/錢包` `/商店列表` `/商店購買`\n"
+        "`/投票開始` `/組隊開團`\n\n"
         "**試用與開版**\n"
         "`/試用狀態` 看剩幾天；`/開版啟用` 輸入開版碼後一直使用\n\n"
         "防詐會自動刪除釣魚連結，管理員不受影響。"
@@ -583,14 +799,10 @@ async def activate(interaction: discord.Interaction, 開版碼: str) -> None:
     if interaction.guild is None:
         await interaction.response.send_message("只能在伺服器裡用。", ephemeral=True)
         return
-    if not ACTIVATION_CODE:
-        await interaction.response.send_message(
-            "尚未設定開版碼：請機器人擁有者在 .env 設定 ACTIVATION_CODE 後重啟。",
-            ephemeral=True,
-        )
-        return
-    if 開版碼.strip() != ACTIVATION_CODE:
-        await interaction.response.send_message("開版碼不正確。", ephemeral=True)
+    result = redeem_serial(開版碼, interaction.guild.id)
+    if result != "ok":
+        msg = {"used":"這組序號已經被使用過了，一組只能開一個伺服器。","revoked":"這組序號已作廢，請聯絡火焰出品。","notfound":"序號不正確，請檢查有沒有打錯。"}[result]
+        await interaction.response.send_message(msg, ephemeral=True)
         return
     update_guild(interaction.guild.id, activated=1, expired_notified=0)
     await interaction.response.send_message(
@@ -1188,6 +1400,353 @@ async def start_scheduled_giveaway(sched) -> None:
     msg=await channel.send(embed=embed,view=view)
     with db() as conn: conn.execute("UPDATE giveaways SET message_id=? WHERE id=?",(msg.id,gid))
 
+# ---------------------------------------------------------------- 新增8功能指令
+def _poll_embed(poll):
+    options=json.loads(poll["options"])
+    with db() as conn:
+        counts=[conn.execute("SELECT COUNT(*) c FROM poll_votes WHERE poll_id=? AND choice=?",(poll["id"],i)).fetchone()["c"] for i in range(len(options))]
+    total=sum(counts)
+    lines=[]
+    for i,(opt,c) in enumerate(zip(options,counts)):
+        pct=int(c*100/total) if total else 0
+        lines.append(f"{i+1}. **{opt}** — {c} 票（{pct}%）")
+    e=discord.Embed(title="🗳️ "+poll["question"],description="\n".join(lines)+f"\n\n共 {total} 人投票"+("（已結束）" if poll["ended"] else "，按按鈕投票、可改票"),color=COLOR)
+    e.set_footer(text=BRAND); return e
+
+async def refresh_poll_message(pid):
+    with db() as conn: poll=conn.execute("SELECT * FROM polls WHERE id=?",(pid,)).fetchone()
+    if not poll or not poll["message_id"]: return
+    guild=bot.get_guild(poll["guild_id"])
+    ch=guild.get_channel(poll["channel_id"]) if guild else None
+    if not isinstance(ch,discord.TextChannel): return
+    try:
+        msg=await ch.fetch_message(poll["message_id"])
+        await msg.edit(embed=_poll_embed(poll),view=None) if poll["ended"] else await msg.edit(embed=_poll_embed(poll))
+    except discord.HTTPException: pass
+
+def _party_embed(party):
+    with db() as conn:
+        members=[r["user_id"] for r in conn.execute("SELECT user_id FROM party_members WHERE party_id=?",(party["id"],))]
+    lines=[f"遊戲：**{party['game']}**",f"人數：{len(members)}/{party['need']}"]
+    if party["note"]: lines.append(party["note"])
+    lines.append("成員："+"、".join(f"<@{u}>" for u in members) if members else "成員：還沒人")
+    if party["ended"]: lines.append("（已結束）")
+    elif len(members)>=party["need"]: lines.append("✅ 已滿員！")
+    e=discord.Embed(title=f"🎮 組隊 #{party['id']}",description="\n".join(lines),color=COLOR); e.set_footer(text=BRAND); return e
+
+async def refresh_party_message(pid):
+    with db() as conn: party=conn.execute("SELECT * FROM parties WHERE id=?",(pid,)).fetchone()
+    if not party or not party["message_id"]: return
+    guild=bot.get_guild(party["guild_id"]); ch=guild.get_channel(party["channel_id"]) if guild else None
+    if not isinstance(ch,discord.TextChannel): return
+    try:
+        msg=await ch.fetch_message(party["message_id"]); await msg.edit(embed=_party_embed(party))
+    except discord.HTTPException: pass
+
+# 1 等級
+@bot.tree.command(name="等級查詢",description="看自己或成員的等級與經驗")
+async def level_query(interaction:discord.Interaction,成員:discord.Member|None=None):
+    if not await require_active(interaction): return
+    target=成員 or interaction.user
+    with db() as conn: r=conn.execute("SELECT xp FROM user_levels WHERE guild_id=? AND user_id=?",(interaction.guild.id,target.id)).fetchone()
+    xp=r["xp"] if r else 0; lv=level_of(xp)
+    await interaction.response.send_message(f"⭐ {target.mention} Lv.{lv}，經驗 {xp}，下一級還差 {xp_for_level(lv+1)-xp}。聊天每分鐘可得 15–25 經驗。",ephemeral=True)
+
+@bot.tree.command(name="等級排行",description="伺服器等級前10名")
+async def level_rank(interaction:discord.Interaction):
+    if not await require_active(interaction): return
+    with db() as conn: rows=conn.execute("SELECT * FROM user_levels WHERE guild_id=? ORDER BY xp DESC LIMIT 10",(interaction.guild.id,)).fetchall()
+    text="\n".join(f"{i+1}. <@{r['user_id']}> Lv.{level_of(r['xp'])}（{r['xp']} 經驗）" for i,r in enumerate(rows)) or "還沒有人有經驗，多聊天吧！"
+    await interaction.response.send_message("🏆 **等級排行**\n"+text,ephemeral=True)
+
+@bot.tree.command(name="等級身分組設定",description="達到指定等級自動給身分組（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+async def level_role_set(interaction:discord.Interaction,等級:int,身分組:discord.Role):
+    if not await require_active(interaction): return
+    if not 1<=等級<=100: await interaction.response.send_message("等級請填 1–100。",ephemeral=True); return
+    with db() as conn: conn.execute("INSERT INTO level_roles(guild_id,level,role_id) VALUES(?,?,?) ON CONFLICT(guild_id,level) DO UPDATE SET role_id=excluded.role_id",(interaction.guild.id,等級,身分組.id))
+    await interaction.response.send_message(f"✅ Lv.{等級} 自動給身分組「{身分組.name}」。記得把機器人身分組拖到它上方。",ephemeral=True)
+
+@bot.tree.command(name="等級開關",description="開啟或關閉聊天等級經驗（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.choices(動作=[app_commands.Choice(name="開啟",value=1),app_commands.Choice(name="關閉",value=0)])
+async def level_toggle(interaction:discord.Interaction,動作:app_commands.Choice[int]):
+    update_guild(interaction.guild.id,level_enabled=動作.value)
+    await interaction.response.send_message(f"等級經驗已{動作.name}。",ephemeral=True)
+
+# 2 簽到商店
+@bot.tree.command(name="簽到",description="每日簽到領火焰幣，連續簽到獎勵更多")
+async def checkin(interaction:discord.Interaction):
+    if not await require_active(interaction): return
+    today=datetime.now(TAIPEI).strftime("%Y-%m-%d"); yesterday=(datetime.now(TAIPEI)-timedelta(days=1)).strftime("%Y-%m-%d")
+    w=wallet_row(interaction.guild.id,interaction.user.id)
+    if w["last_checkin"]==today:
+        await interaction.response.send_message(f"今天已簽到，餘額 {w['coins']} 火焰幣。明天再來！",ephemeral=True); return
+    streak=w["streak"]+1 if w["last_checkin"]==yesterday else 1
+    reward=50+min(streak-1,10)*5
+    with db() as conn: conn.execute("UPDATE user_wallets SET coins=coins+?,last_checkin=?,streak=? WHERE guild_id=? AND user_id=?",(reward,today,streak,interaction.guild.id,interaction.user.id))
+    await interaction.response.send_message(f"🪙 簽到成功！連續 {streak} 天，領 {reward} 火焰幣，餘額 {w['coins']+reward}。",ephemeral=True)
+
+@bot.tree.command(name="錢包",description="看火焰幣餘額與連續簽到")
+async def wallet_cmd(interaction:discord.Interaction):
+    if not await require_active(interaction): return
+    w=wallet_row(interaction.guild.id,interaction.user.id)
+    await interaction.response.send_message(f"👛 餘額 {w['coins']} 火焰幣，連續簽到 {w['streak']} 天。用 `/簽到` 領幣、`/商店列表` 換獎品。",ephemeral=True)
+
+@bot.tree.command(name="商店列表",description="看火焰幣商店商品")
+async def shop_list(interaction:discord.Interaction):
+    if not await require_active(interaction): return
+    with db() as conn: rows=conn.execute("SELECT * FROM shop_items WHERE guild_id=? AND enabled=1 ORDER BY id",(interaction.guild.id,)).fetchall()
+    text="\n".join(f"#{r['id']} **{r['name']}** — {r['price']} 幣"+(f"（{r['description']}）" if r["description"] else "") for r in rows) or "商店還沒上架，管理員用 `/商店新增`。"
+    await interaction.response.send_message("🛒 **火焰幣商店**\n"+text+"\n購買：`/商店購買 編號`",ephemeral=True)
+
+@bot.tree.command(name="商店新增",description="新增商店商品，可綁身分組自動發放（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+async def shop_add(interaction:discord.Interaction,名稱:str,價格:int,說明:str="",身分組:discord.Role|None=None):
+    if not await require_active(interaction): return
+    if 價格<0: await interaction.response.send_message("價格不能負數。",ephemeral=True); return
+    with db() as conn:
+        cur=conn.execute("INSERT INTO shop_items(guild_id,name,price,description,role_id) VALUES(?,?,?,?,?)",(interaction.guild.id,名稱[:80],價格,說明[:200],身分組.id if 身分組 else None))
+    await interaction.response.send_message(f"✅ 商品 #{cur.lastrowid}「{名稱}」{價格} 幣已上架"+(f"，購買自動給「{身分組.name}」。" if 身分組 else "，購買後請管理員發獎。"),ephemeral=True)
+
+@bot.tree.command(name="商店購買",description="用火焰幣購買商店商品")
+async def shop_buy(interaction:discord.Interaction,編號:int):
+    if not await require_active(interaction): return
+    with db() as conn:
+        item=conn.execute("SELECT * FROM shop_items WHERE id=? AND guild_id=? AND enabled=1",(編號,interaction.guild.id)).fetchone()
+    if item is None: await interaction.response.send_message("找不到這個商品。",ephemeral=True); return
+    w=wallet_row(interaction.guild.id,interaction.user.id)
+    if w["coins"]<item["price"]:
+        await interaction.response.send_message(f"火焰幣不足：需要 {item['price']}，你有 {w['coins']}。先 `/簽到`。",ephemeral=True); return
+    role=interaction.guild.get_role(item["role_id"]) if item["role_id"] else None
+    if item["role_id"] and role is None:
+        await interaction.response.send_message("商品綁的身分組已被刪除，請管理員處理，未扣幣。",ephemeral=True); return
+    with db() as conn:
+        cur=conn.execute("UPDATE user_wallets SET coins=coins-? WHERE guild_id=? AND user_id=? AND coins>=?",(item["price"],interaction.guild.id,interaction.user.id,item["price"]))
+        if cur.rowcount!=1:
+            await interaction.response.send_message("火焰幣不足，未扣幣。",ephemeral=True); return
+        conn.execute("INSERT INTO shop_purchases(guild_id,user_id,item_id,price,created_at) VALUES(?,?,?,?,?)",(interaction.guild.id,interaction.user.id,item["id"],item["price"],datetime.now(timezone.utc).isoformat()))
+    extra=""
+    if role and isinstance(interaction.user,discord.Member):
+        try: await interaction.user.add_roles(role,reason="商店購買"); extra=f"，已給身分組「{role.name}」"
+        except discord.Forbidden: extra="，但機器人權限不足給不了身分組，請找管理員（已扣幣請管理員補發）"
+    await interaction.response.send_message(f"🛒 購買成功「{item['name']}」，扣 {item['price']} 幣{extra}。",ephemeral=True)
+
+@bot.tree.command(name="商店刪除",description="下架商店商品（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+async def shop_delete(interaction:discord.Interaction,編號:int):
+    with db() as conn: cur=conn.execute("UPDATE shop_items SET enabled=0 WHERE id=? AND guild_id=?",(編號,interaction.guild.id))
+    await interaction.response.send_message("已下架。" if cur.rowcount else "找不到商品。",ephemeral=True)
+
+# 5 工單
+@bot.tree.command(name="工單設定",description="設定工單分類與客服身分組（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+async def ticket_setup(interaction:discord.Interaction,分類:discord.CategoryChannel|None=None,客服身分組:discord.Role|None=None):
+    update_guild(interaction.guild.id,ticket_category_id=分類.id if 分類 else None,ticket_staff_role_id=客服身分組.id if 客服身分組 else None)
+    await interaction.response.send_message("✅ 工單設定完成，再用 `/工單面板` 發開單按鈕。",ephemeral=True)
+
+@bot.tree.command(name="工單面板",description="發工單客服面板到目前頻道（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+async def ticket_panel(interaction:discord.Interaction):
+    if not await require_active(interaction): return
+    view=discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label="🎫 開啟工單",style=discord.ButtonStyle.primary,custom_id="flame_ticket:open"))
+    e=discord.Embed(title="🎫 工單客服",description="有問題按下方按鈕，會開一個只有你和管理員看得到的私人頻道。",color=COLOR); e.set_footer(text=BRAND)
+    await interaction.response.send_message(embed=e,view=view)
+
+@bot.tree.command(name="工單關閉",description="關閉目前工單頻道（管理員或開單者）")
+async def ticket_close(interaction:discord.Interaction):
+    with db() as conn: t=conn.execute("SELECT * FROM tickets WHERE channel_id=? AND closed=0",(interaction.channel.id,)).fetchone()
+    if t is None: await interaction.response.send_message("這裡不是工單頻道。",ephemeral=True); return
+    is_admin=isinstance(interaction.user,discord.Member) and interaction.user.guild_permissions.administrator
+    if not is_admin and interaction.user.id!=t["user_id"]:
+        await interaction.response.send_message("只有管理員或開單者能關閉。",ephemeral=True); return
+    with db() as conn: conn.execute("UPDATE tickets SET closed=1 WHERE channel_id=?",(interaction.channel.id,))
+    await interaction.response.send_message("工單即將關閉，感謝使用 🔥")
+    try: await interaction.channel.delete(reason="工單關閉")
+    except discord.HTTPException: pass
+
+# 6 自動管理
+@bot.tree.command(name="自動管理開關",description="開啟或關閉自動刪廣告與髒話過濾（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.choices(動作=[app_commands.Choice(name="開啟",value=1),app_commands.Choice(name="關閉",value=0)])
+async def automod_toggle(interaction:discord.Interaction,動作:app_commands.Choice[int]):
+    update_guild(interaction.guild.id,automod_enabled=動作.value)
+    await interaction.response.send_message(f"自動刪廣告／髒話過濾已{動作.name}。",ephemeral=True)
+
+@bot.tree.command(name="髒話新增",description="新增自訂封鎖詞（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+async def badword_add(interaction:discord.Interaction,詞:str):
+    with db() as conn: conn.execute("INSERT OR IGNORE INTO bad_words(guild_id,word) VALUES(?,?)",(interaction.guild.id,詞.strip()[:50]))
+    await interaction.response.send_message(f"已封鎖「{詞.strip()[:50]}」，含此詞訊息會自動刪除。",ephemeral=True)
+
+@bot.tree.command(name="髒話刪除",description="移除自訂封鎖詞（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+async def badword_del(interaction:discord.Interaction,詞:str):
+    with db() as conn: cur=conn.execute("DELETE FROM bad_words WHERE guild_id=? AND word=?",(interaction.guild.id,詞.strip()))
+    await interaction.response.send_message("已移除。" if cur.rowcount else "清單裡沒有這個詞。",ephemeral=True)
+
+@bot.tree.command(name="髒話列表",description="看自訂封鎖詞（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+async def badword_list(interaction:discord.Interaction):
+    with db() as conn: words=[r["word"] for r in conn.execute("SELECT word FROM bad_words WHERE guild_id=?",(interaction.guild.id,))]
+    await interaction.response.send_message("自訂封鎖詞："+"、".join(words) if words else "還沒自訂封鎖詞（內建髒話與廣告規則仍生效）。",ephemeral=True)
+
+# 4 投票
+@bot.tree.command(name="投票開始",description="開始投票，選項用｜分隔，最多5個")
+async def poll_start(interaction:discord.Interaction,問題:str,選項:str,分鐘:int=0):
+    if not await require_active(interaction): return
+    opts=[o.strip() for o in re.split(r"[｜|,，]",選項) if o.strip()][:5]
+    if len(opts)<2: await interaction.response.send_message("至少給2個選項，用｜分隔。例：紅隊｜藍隊",ephemeral=True); return
+    ends=(datetime.now(timezone.utc)+timedelta(minutes=分鐘)).isoformat() if 分鐘>0 else None
+    with db() as conn:
+        cur=conn.execute("INSERT INTO polls(guild_id,channel_id,question,options,ends_at,creator_id) VALUES(?,?,?,?,?,?)",(interaction.guild.id,interaction.channel.id,問題[:200],json.dumps(opts,ensure_ascii=False),ends,interaction.user.id))
+        pid=cur.lastrowid; poll=conn.execute("SELECT * FROM polls WHERE id=?",(pid,)).fetchone()
+    view=discord.ui.View(timeout=None)
+    for i,o in enumerate(opts): view.add_item(discord.ui.Button(label=o[:80],style=discord.ButtonStyle.primary,custom_id=f"flame_poll:{pid}:{i}"))
+    await interaction.response.send_message(embed=_poll_embed(poll),view=view)
+    msg=await interaction.original_response()
+    with db() as conn: conn.execute("UPDATE polls SET message_id=? WHERE id=?",(msg.id,pid))
+
+@bot.tree.command(name="投票結束",description="結束投票並公布結果（發起人或管理員）")
+async def poll_end(interaction:discord.Interaction,編號:int):
+    with db() as conn: poll=conn.execute("SELECT * FROM polls WHERE id=? AND guild_id=?",(編號,interaction.guild.id)).fetchone()
+    if poll is None: await interaction.response.send_message("找不到投票。",ephemeral=True); return
+    is_admin=isinstance(interaction.user,discord.Member) and interaction.user.guild_permissions.administrator
+    if not is_admin and interaction.user.id!=poll["creator_id"]:
+        await interaction.response.send_message("只有發起人或管理員能結束。",ephemeral=True); return
+    with db() as conn:
+        conn.execute("UPDATE polls SET ended=1 WHERE id=?",(編號,)); poll=conn.execute("SELECT * FROM polls WHERE id=?",(編號,)).fetchone()
+    await refresh_poll_message(編號)
+    await interaction.response.send_message(embed=_poll_embed(poll))
+
+# 8 組隊
+@bot.tree.command(name="組隊開團",description="開遊戲組隊團，按鈕加入")
+async def party_start(interaction:discord.Interaction,遊戲:str,人數:int,說明:str=""):
+    if not await require_active(interaction): return
+    if not 2<=人數<=25: await interaction.response.send_message("人數請填 2–25。",ephemeral=True); return
+    with db() as conn:
+        cur=conn.execute("INSERT INTO parties(guild_id,channel_id,game,need,note,host_id) VALUES(?,?,?,?,?,?)",(interaction.guild.id,interaction.channel.id,遊戲[:80],人數,說明[:200],interaction.user.id))
+        pid=cur.lastrowid
+        conn.execute("INSERT INTO party_members(party_id,user_id) VALUES(?,?)",(pid,interaction.user.id))
+        party=conn.execute("SELECT * FROM parties WHERE id=?",(pid,)).fetchone()
+    view=discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label="🎮 加入",style=discord.ButtonStyle.success,custom_id=f"flame_party:{pid}:join"))
+    view.add_item(discord.ui.Button(label="退出",style=discord.ButtonStyle.secondary,custom_id=f"flame_party:{pid}:leave"))
+    await interaction.response.send_message(embed=_party_embed(party),view=view)
+    msg=await interaction.original_response()
+    with db() as conn: conn.execute("UPDATE parties SET message_id=? WHERE id=?",(msg.id,pid))
+
+@bot.tree.command(name="組隊結束",description="結束組隊團（團長或管理員）")
+async def party_end(interaction:discord.Interaction,編號:int):
+    with db() as conn: party=conn.execute("SELECT * FROM parties WHERE id=? AND guild_id=?",(編號,interaction.guild.id)).fetchone()
+    if party is None: await interaction.response.send_message("找不到這團。",ephemeral=True); return
+    is_admin=isinstance(interaction.user,discord.Member) and interaction.user.guild_permissions.administrator
+    if not is_admin and interaction.user.id!=party["host_id"]:
+        await interaction.response.send_message("只有團長或管理員能結束。",ephemeral=True); return
+    with db() as conn: conn.execute("UPDATE parties SET ended=1 WHERE id=?",(編號,))
+    await refresh_party_message(編號)
+    await interaction.response.send_message(f"組隊 #{編號} 已結束。",ephemeral=True)
+
+# 14 開播通知
+@bot.tree.command(name="開播通知設定",description="設定 YouTube 新片/Twitch 開播通知（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.choices(平台=[app_commands.Choice(name="YouTube（填頻道ID，UC開頭）",value="youtube"),app_commands.Choice(name="Twitch（填帳號名稱）",value="twitch")])
+async def stream_setup(interaction:discord.Interaction,平台:app_commands.Choice[str],帳號:str,通知頻道:discord.TextChannel):
+    if not await require_active(interaction): return
+    account=帳號.strip().lstrip("@")
+    if 平台.value=="youtube" and not account.startswith("UC"):
+        await interaction.response.send_message("YouTube 請填頻道ID（UC開頭，在頻道「關於」頁可看），不是頻道名稱。",ephemeral=True); return
+    with db() as conn:
+        conn.execute("INSERT INTO stream_subs(guild_id,platform,account,notify_channel_id) VALUES(?,?,?,?) ON CONFLICT(guild_id,platform,account) DO UPDATE SET notify_channel_id=excluded.notify_channel_id,enabled=1",(interaction.guild.id,平台.value,account,通知頻道.id))
+    await interaction.response.send_message(f"✅ 已設定 {平台.value}「{account}」通知到 {通知頻道.mention}，每5分鐘檢查一次，新片/開播會通知（第一次只記錄不通知舊片）。",ephemeral=True)
+
+@bot.tree.command(name="開播通知列表",description="看開播通知設定（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+async def stream_list(interaction:discord.Interaction):
+    with db() as conn: rows=conn.execute("SELECT * FROM stream_subs WHERE guild_id=? AND enabled=1",(interaction.guild.id,)).fetchall()
+    text="\n".join(f"#{r['id']} {r['platform']} {r['account']} → <#{r['notify_channel_id']}>" for r in rows) or "還沒設定，用 `/開播通知設定`。"
+    await interaction.response.send_message("📺 **開播通知**\n"+text,ephemeral=True)
+
+@bot.tree.command(name="開播通知刪除",description="刪除開播通知設定（管理員）")
+@app_commands.checks.has_permissions(administrator=True)
+async def stream_delete(interaction:discord.Interaction,編號:int):
+    with db() as conn: cur=conn.execute("UPDATE stream_subs SET enabled=0 WHERE id=? AND guild_id=?",(編號,interaction.guild.id))
+    await interaction.response.send_message("已刪除。" if cur.rowcount else "找不到設定。",ephemeral=True)
+
+async def check_streams():
+    with db() as conn: subs=conn.execute("SELECT * FROM stream_subs WHERE enabled=1").fetchall()
+    for sub in subs:
+        if not is_active(ensure_guild(sub["guild_id"])): continue
+        guild=bot.get_guild(sub["guild_id"])
+        ch=guild.get_channel(sub["notify_channel_id"]) if guild else None
+        if not isinstance(ch,discord.TextChannel): continue
+        try:
+            timeout=aiohttp.ClientTimeout(total=8)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                if sub["platform"]=="youtube":
+                    async with session.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={sub['account']}") as resp:
+                        if resp.status!=200: continue
+                        body=await resp.text()
+                    m=re.search(r"<yt:videoId>([^<]+)</yt:videoId>",body)
+                    t=re.search(r"<entry>.*?<title>([^<]+)</title>",body,re.S)
+                    if not m: continue
+                    vid=m.group(1)
+                    if sub["last_id"] is None:
+                        with db() as conn: conn.execute("UPDATE stream_subs SET last_id=? WHERE id=?",(vid,sub["id"]))
+                    elif vid!=sub["last_id"]:
+                        with db() as conn: conn.execute("UPDATE stream_subs SET last_id=? WHERE id=?",(vid,sub["id"]))
+                        await ch.send(f"📺 YouTube 新影片：**{t.group(1) if t else ''}**\nhttps://www.youtube.com/watch?v={vid}")
+                else:
+                    async with session.get(f"https://decapi.me/twitch/uptime/{sub['account']}") as resp:
+                        if resp.status!=200: continue
+                        body=(await resp.text()).strip()
+                    live="offline" not in body.lower() and "not found" not in body.lower()
+                    if live and sub["last_id"]!="live":
+                        with db() as conn: conn.execute("UPDATE stream_subs SET last_id='live' WHERE id=?",(sub["id"],))
+                        await ch.send(f"🔴 Twitch 開播了！**{sub['account']}** 已直播 {body}\nhttps://www.twitch.tv/{sub['account']}")
+                    elif not live and sub["last_id"]=="live":
+                        with db() as conn: conn.execute("UPDATE stream_subs SET last_id=NULL WHERE id=?",(sub["id"],))
+        except Exception:
+            continue
+
+# 17 警告踢人紀錄
+@bot.tree.command(name="警告",description="警告成員並記錄（管理員）")
+@app_commands.checks.has_permissions(moderate_members=True)
+async def warn_cmd(interaction:discord.Interaction,成員:discord.Member,原因:str):
+    log_mod(interaction.guild.id,成員.id,interaction.user.id,"警告",原因)
+    with db() as conn: cnt=conn.execute("SELECT COUNT(*) c FROM mod_logs WHERE guild_id=? AND user_id=? AND action='警告'",(interaction.guild.id,成員.id)).fetchone()["c"]
+    try: await 成員.send(f"你在「{interaction.guild.name}」收到警告：{原因}（累計 {cnt} 次）")
+    except discord.HTTPException: pass
+    await interaction.response.send_message(f"⚠️ 已警告 {成員.mention}：{原因}（累計 {cnt} 次）",ephemeral=True)
+
+@bot.tree.command(name="警告紀錄",description="看成員警告與管理紀錄（管理員）")
+@app_commands.checks.has_permissions(moderate_members=True)
+async def warn_history(interaction:discord.Interaction,成員:discord.Member):
+    with db() as conn: rows=conn.execute("SELECT * FROM mod_logs WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 15",(interaction.guild.id,成員.id)).fetchall()
+    text="\n".join(f"{r['created_at'][:10]} {r['action']}：{r['reason'] or '—'}（<@{r['moderator_id']}>）" for r in rows) or "沒有紀錄，是好成員 👍"
+    await interaction.response.send_message(f"📋 {成員.mention} 管理紀錄\n"+text,ephemeral=True)
+
+@bot.tree.command(name="踢出",description="踢出成員並記錄原因（管理員）")
+@app_commands.checks.has_permissions(kick_members=True)
+async def kick_cmd(interaction:discord.Interaction,成員:discord.Member,原因:str="未說明"):
+    if 成員.id==interaction.user.id: await interaction.response.send_message("不能踢自己。",ephemeral=True); return
+    log_mod(interaction.guild.id,成員.id,interaction.user.id,"踢出",原因)
+    try: await 成員.send(f"你已被踢出「{interaction.guild.name}」：{原因}")
+    except discord.HTTPException: pass
+    try: await 成員.kick(reason=原因)
+    except discord.Forbidden:
+        await interaction.response.send_message("踢不了：機器人身分組要比對方高，且要有踢出權限。",ephemeral=True); return
+    await interaction.response.send_message(f"👢 已踢出 {成員}：{原因}，紀錄已保存。",ephemeral=True)
+
+@bot.tree.command(name="管理紀錄",description="看最近管理動作（管理員）")
+@app_commands.checks.has_permissions(moderate_members=True)
+async def mod_history(interaction:discord.Interaction):
+    with db() as conn: rows=conn.execute("SELECT * FROM mod_logs WHERE guild_id=? ORDER BY id DESC LIMIT 15",(interaction.guild.id,)).fetchall()
+    text="\n".join(f"{r['created_at'][:10]} {r['action']} <@{r['user_id']}>：{r['reason'] or '—'}" for r in rows) or "還沒有管理紀錄。"
+    await interaction.response.send_message("📋 **最近管理紀錄**\n"+text,ephemeral=True)
+
+
 # ---------------------------------------------------------------- 背景排程
 @tasks.loop(minutes=1)
 async def background_loop() -> None:
@@ -1246,6 +1805,13 @@ async def background_loop() -> None:
     for giveaway in due:
         await finish_giveaway(giveaway)
 
+    # 投票到期結算 + 開播檢查（每5分鐘）
+    with db() as conn:
+        due_polls=conn.execute("SELECT id FROM polls WHERE ended=0 AND ends_at IS NOT NULL AND ends_at<=?",(now_utc.isoformat(),)).fetchall()
+        for dp in due_polls: conn.execute("UPDATE polls SET ended=1 WHERE id=?",(dp["id"],))
+    for dp in due_polls: await refresh_poll_message(dp["id"])
+    if now_tw.minute%5==0:
+        await check_streams()
     # 試用提醒：剩 3 天內、每天晚上 8 點提醒一次；到期通知一次
     if hhmm != "20:00":
         return
@@ -1297,23 +1863,46 @@ async def on_app_command_error(
 # Render 免費 Web Service 需要綁定 PORT 並回應 HTTP，否則會被判定部署失敗。
 # 這裡只回固定狀態，不洩漏金鑰或伺服器資料。
 class _HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802 - http.server 固定名稱
-        if self.path.split("?", 1)[0] not in ("/", "/healthz"):
-            self.send_response(404)
-            self.end_headers()
-            self.wfile.write(b"not found")
-            return
-        body = json.dumps(
-            {"ok": True, "service": "flame-dc-bot", "bot_ready": bot.is_ready()}
-        ).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args: object) -> None:
-        pass  # 健康檢查很頻繁，不洗版 log
+    def _send(self, status, obj):
+        body=json.dumps(obj,ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type","application/json; charset=utf-8")
+        self.send_header("Content-Length",str(len(body)))
+        self.send_header("Access-Control-Allow-Origin","*")
+        self.send_header("Access-Control-Allow-Headers","Content-Type, X-Admin-Key")
+        self.send_header("Access-Control-Allow-Methods","GET, POST, OPTIONS")
+        self.end_headers(); self.wfile.write(body)
+    def do_OPTIONS(self):
+        self._send(200,{"ok":True})
+    def _admin_ok(self):
+        key=self.headers.get("X-Admin-Key","")
+        return bool(ADMIN_API_KEY) and hmac.compare_digest(key,ADMIN_API_KEY)
+    def _body(self):
+        try:
+            n=int(self.headers.get("Content-Length","0")); return json.loads(self.rfile.read(n) or b"{}")
+        except Exception: return {}
+    def do_GET(self):
+        path=self.path.split("?",1)[0]
+        if path in ("/","/healthz"):
+            self._send(200,{"ok":True,"service":"flame-dc-bot","bot_ready":bot.is_ready()}); return
+        if path=="/api/serials":
+            if not self._admin_ok(): self._send(401,{"ok":False,"error":"管理金鑰不正確"}); return
+            self._send(200,{"ok":True,"serials":list_serials()}); return
+        self._send(404,{"ok":False,"error":"not found"})
+    def do_POST(self):
+        path=self.path.split("?",1)[0]
+        if path not in ("/api/serials","/api/serials/revoke"):
+            self._send(404,{"ok":False,"error":"not found"}); return
+        if not self._admin_ok(): self._send(401,{"ok":False,"error":"管理金鑰不正確"}); return
+        data=self._body()
+        if path=="/api/serials":
+            codes=generate_serials(data.get("count",1),str(data.get("note","")))
+            self._send(200,{"ok":True,"codes":codes,"warning":"序號只顯示這一次，請立刻複製保存"})
+        else:
+            ok=revoke_serial(int(data.get("id",0)))
+            self._send(200 if ok else 400,{"ok":ok,"error":None if ok else "找不到或已使用，不能作廢"})
+    def log_message(self, format, *args):
+        pass
 
 
 def start_health_server() -> None:
