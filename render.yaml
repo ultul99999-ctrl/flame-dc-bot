@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: flame-dc-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      # 金鑰與開版碼在 Render 後台手動填，不要寫進程式碼或 GitHub
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: ACTIVATION_CODE
+        sync: false
+      - key: URLHAUS_AUTH_KEY
+        sync: false
+      - key: TEST_GUILD_ID
+        sync: false
