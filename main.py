@@ -36,6 +36,26 @@ DB_PATH = BASE_DIR / "flame_dc_bot.db"
 BLOCKLIST_PATH = BASE_DIR / "blocklist.txt"
 TAIPEI = ZoneInfo("Asia/Taipei")
 TRIAL_DAYS = 15
+# 序號方案：月費 30 天 NT$199、季費 90 天 NT$499、年費 365 天 NT$1,699、買斷 NT$2,999（永久）
+PLANS = {
+    "monthly":   {"label": "月費", "days": 30,   "price": 199,  "prefix": "FLAME-M"},
+    "quarterly": {"label": "季費", "days": 90,   "price": 499,  "prefix": "FLAME-Q"},
+    "yearly":    {"label": "年費", "days": 365,  "price": 1699, "prefix": "FLAME-Y"},
+    "lifetime":  {"label": "買斷", "days": None, "price": 2999, "prefix": "FLAME-L"},
+}
+PLAN_ALIASES = {
+    "monthly": "monthly", "month": "monthly", "月費": "monthly", "月": "monthly",
+    "quarterly": "quarterly", "quarter": "quarterly", "季費": "quarterly", "季": "quarterly",
+    "yearly": "yearly", "year": "yearly", "annual": "yearly", "年費": "yearly", "年": "yearly",
+    "lifetime": "lifetime", "buyout": "lifetime", "permanent": "lifetime", "買斷": "lifetime", "永久": "lifetime",
+}
+PRICE_TEXT = "月費 NT$199／30天、季費 NT$499／90天、年費 NT$1,699／365天、買斷 NT$2,999（永久）"
+
+def normalize_plan(plan) -> str:
+    key = str(plan or "lifetime").strip().lower()
+    if key not in PLAN_ALIASES:
+        raise ValueError(f"未知方案：{plan}（可用 monthly/quarterly/yearly/lifetime）")
+    return PLAN_ALIASES[key]
 BRAND = "火焰出品"
 COLOR = discord.Color.from_rgb(0xE8, 0x6B, 0x1E)  # 火焰橘
 
@@ -128,7 +148,9 @@ def init_db() -> None:
                 antiphish INTEGER NOT NULL DEFAULT 1,
                 welcome_message TEXT,
                 trial_reminded_date TEXT,
-                expired_notified INTEGER NOT NULL DEFAULT 0
+                expired_notified INTEGER NOT NULL DEFAULT 0,
+                plan TEXT,
+                paid_until TEXT
             );
             CREATE TABLE IF NOT EXISTS activation_serials (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -138,7 +160,9 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 used_guild_id INTEGER,
                 used_at TEXT,
-                revoked INTEGER NOT NULL DEFAULT 0
+                revoked INTEGER NOT NULL DEFAULT 0,
+                plan TEXT NOT NULL DEFAULT 'lifetime',
+                days INTEGER
             );
             CREATE TABLE IF NOT EXISTS announcements (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -244,6 +268,10 @@ def init_db() -> None:
                          ("automod_enabled","INTEGER NOT NULL DEFAULT 1"),
                          ("ticket_category_id","INTEGER"),("ticket_staff_role_id","INTEGER")]:
             add_col("guilds",col,decl)
+        for col,decl in [("plan","TEXT"),("paid_until","TEXT")]:
+            add_col("guilds",col,decl)
+        for col,decl in [("plan","TEXT NOT NULL DEFAULT 'lifetime'"),("days","INTEGER")]:
+            add_col("activation_serials",col,decl)
         for col,decl in [("kind","TEXT NOT NULL DEFAULT 'button'"),("required_role_id","INTEGER"),
                          ("voice_channel_id","INTEGER"),("promo_task_id","INTEGER"),("serial_prize","TEXT")]:
             add_col("giveaways",col,decl)
@@ -281,62 +309,114 @@ def update_guild(guild_id: int, **fields) -> None:
 def _serial_hash(code: str) -> str:
     return hashlib.sha256(code.strip().upper().encode()).hexdigest()
 
-def generate_serials(count: int = 1, note: str = "") -> list[str]:
+def generate_serials(count: int = 1, note: str = "", plan: str = "lifetime") -> list[str]:
+    plan = normalize_plan(plan)
+    info = PLANS[plan]
     count=max(1,min(int(count),100)); codes=[]
     alphabet="ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     with db() as conn:
         while len(codes)<count:
             raw="".join(secrets.choice(alphabet) for _ in range(16))
-            code="FLAME-"+"-".join(raw[i:i+4] for i in range(0,16,4))
+            code=info["prefix"]+"-"+"-".join(raw[i:i+4] for i in range(0,16,4))
             try:
-                conn.execute("INSERT INTO activation_serials(code_hash,code_hint,note,created_at) VALUES(?,?,?,?)",
-                    (_serial_hash(code),code[-4:],note[:200],datetime.now(timezone.utc).isoformat()))
+                conn.execute("INSERT INTO activation_serials(code_hash,code_hint,note,created_at,plan,days) VALUES(?,?,?,?,?,?)",
+                    (_serial_hash(code),code[-4:],note[:200],datetime.now(timezone.utc).isoformat(),plan,info["days"]))
                 codes.append(code)
             except sqlite3.IntegrityError:
                 continue
     return codes
 
-def redeem_serial(code: str, guild_id: int) -> str:
-    """回傳 ok/used/revoked/notfound；原子更新避免同一組被兩伺服器用。"""
+def redeem_serial(code: str, guild_id: int) -> dict:
+    """兌換序號：月/季/年從目前到期日往後累加（未到期續費不吃掉剩餘天數，
+    試用中兌換從試用到期日起算）；買斷永久。回傳 dict(status, plan, days, paid_until)。
+    原子更新避免同一組被兩伺服器用。舊序號（無 plan）視為買斷。"""
+    now = datetime.now(timezone.utc)
     with db() as conn:
         row=conn.execute("SELECT * FROM activation_serials WHERE code_hash=?",(_serial_hash(code),)).fetchone()
-        if row is None: return "notfound"
-        if row["revoked"]: return "revoked"
-        if row["used_guild_id"] is not None: return "used"
+        if row is None: return {"status":"notfound"}
+        if row["revoked"]: return {"status":"revoked"}
+        if row["used_guild_id"] is not None: return {"status":"used"}
+        plan = normalize_plan(row["plan"] or "lifetime")
+        days = row["days"] if row["days"] is not None else PLANS[plan]["days"]
         cur=conn.execute("UPDATE activation_serials SET used_guild_id=?,used_at=? WHERE id=? AND used_guild_id IS NULL AND revoked=0",
-            (guild_id,datetime.now(timezone.utc).isoformat(),row["id"]))
-        return "ok" if cur.rowcount==1 else "used"
+            (guild_id,now.isoformat(),row["id"]))
+        if cur.rowcount!=1: return {"status":"used"}
+        grow=conn.execute("SELECT * FROM guilds WHERE guild_id=?",(guild_id,)).fetchone()
+        if grow is None:
+            conn.execute("INSERT INTO guilds (guild_id, trial_start) VALUES (?, ?)",(guild_id,now.isoformat()))
+            grow=conn.execute("SELECT * FROM guilds WHERE guild_id=?",(guild_id,)).fetchone()
+        if plan=="lifetime" or days is None:
+            conn.execute("UPDATE guilds SET activated=1, plan='lifetime', paid_until=NULL, expired_notified=0 WHERE guild_id=?",(guild_id,))
+            return {"status":"ok","plan":plan,"days":None,"paid_until":None}
+        # 累加起點：目前付費到期日 / 試用到期日 / 現在，取最晚者
+        base=now
+        if grow["paid_until"]:
+            base=max(base,datetime.fromisoformat(grow["paid_until"]))
+        trial_end=datetime.fromisoformat(grow["trial_start"])+timedelta(days=TRIAL_DAYS)
+        if not grow["activated"]:
+            base=max(base,trial_end)
+        paid_until=base+timedelta(days=int(days))
+        conn.execute("UPDATE guilds SET activated=1, plan=?, paid_until=?, expired_notified=0 WHERE guild_id=?",
+            (plan,paid_until.isoformat(),guild_id))
+        return {"status":"ok","plan":plan,"days":int(days),"paid_until":paid_until.isoformat()}
 
 def list_serials(limit: int = 100) -> list[dict]:
     with db() as conn:
-        rows=conn.execute("SELECT id,code_hint,note,created_at,used_guild_id,used_at,revoked FROM activation_serials ORDER BY id DESC LIMIT ?",(max(1,min(limit,500)),)).fetchall()
-    return [dict(r) for r in rows]
+        rows=conn.execute("SELECT id,code_hint,note,created_at,used_guild_id,used_at,revoked,plan,days FROM activation_serials ORDER BY id DESC LIMIT ?",(max(1,min(limit,500)),)).fetchall()
+    out=[]
+    for r in rows:
+        d=dict(r); plan=normalize_plan(d.get("plan") or "lifetime")
+        d["plan"]=plan; d["plan_label"]=PLANS[plan]["label"]; d["price"]=PLANS[plan]["price"]
+        if d.get("days") is None: d["days"]=PLANS[plan]["days"]
+        out.append(d)
+    return out
 
 def revoke_serial(serial_id: int) -> bool:
     with db() as conn:
         cur=conn.execute("UPDATE activation_serials SET revoked=1 WHERE id=? AND used_guild_id IS NULL",(serial_id,))
     return cur.rowcount==1
 
-# ---------------------------------------------------------------- 試用 / 開版
+# ---------------------------------------------------------------- 試用 / 付費到期
 def trial_expiry(row: sqlite3.Row) -> datetime:
     start = datetime.fromisoformat(row["trial_start"])
     return start + timedelta(days=TRIAL_DAYS)
 
+def paid_expiry(row) -> datetime | None:
+    """付費到期時間；買斷或未付費回 None。"""
+    try:
+        v=row["paid_until"]
+    except Exception:
+        v=None
+    return datetime.fromisoformat(v) if v else None
+
+def is_lifetime(row) -> bool:
+    # 已啟用且沒有付費到期日 = 買斷（含舊版開版序號）
+    return bool(row["activated"]) and paid_expiry(row) is None
+
+def effective_expiry(row) -> datetime | None:
+    """目前可用到何時；買斷回 None。付費中以 paid_until 為準，否則試用到期日。"""
+    if is_lifetime(row):
+        return None
+    pe=paid_expiry(row)
+    if row["activated"] and pe is not None:
+        return pe
+    return trial_expiry(row)
 
 def is_active(row: sqlite3.Row) -> bool:
-    """已開版，或還在 15 天試用期內，就能用全部功能。"""
-    if row["activated"]:
-        return True
-    return datetime.now(timezone.utc) < trial_expiry(row)
+    """買斷、付費未到期，或還在 15 天試用期內，就能用全部功能。到期自動停用。"""
+    exp=effective_expiry(row)
+    return exp is None or datetime.now(timezone.utc) < exp
 
+def days_left_until(exp: datetime | None) -> int:
+    if exp is None: return 0
+    left=exp-datetime.now(timezone.utc)
+    return max(0, left.days + (1 if left.seconds>0 else 0))
 
 def trial_days_left(row: sqlite3.Row) -> int:
-    left = trial_expiry(row) - datetime.now(timezone.utc)
-    return max(0, left.days + (1 if left.seconds > 0 else 0))
-
+    return days_left_until(effective_expiry(row))
 
 async def require_active(interaction: discord.Interaction) -> bool:
-    """試用到期又沒開版時擋下功能，並告訴管理員怎麼開版。"""
+    """試用/付費到期時擋下功能，並告訴管理員怎麼續費。"""
     if interaction.guild is None:
         await interaction.response.send_message("這個指令只能在伺服器裡用。", ephemeral=True)
         return False
@@ -344,10 +424,10 @@ async def require_active(interaction: discord.Interaction) -> bool:
     if is_active(row):
         return True
     await interaction.response.send_message(
-        "🔥 15 天免費試用已到期，功能已暫停。\n"
-        "開版後即可一直使用：請聯絡火焰出品取得開版碼，"
-        "再由管理員輸入 `/開版啟用`。\n"
-        "設定會保留 30 天，開版後不用重設。",
+        "🔥 使用期限已到期，功能已暫停。\n"
+        f"續費方案：{PRICE_TEXT}。\n"
+        "請聯絡火焰出品取得序號，再由管理員輸入 `/開版啟用`，輸入後立刻恢復。\n"
+        "設定會保留，續費後不用重設。",
         ephemeral=True,
     )
     return False
@@ -388,7 +468,7 @@ async def on_guild_join(guild: discord.Guild) -> None:
         expiry = trial_expiry(row).astimezone(TAIPEI).strftime("%Y-%m-%d")
         await channel.send(
             f"🔥 感謝邀請火焰 DC 機器人（{BRAND}）！\n"
-            f"免費試用 15 天，到 {expiry}。試用期間開版就能一直免費使用。\n"
+            f"免費試用 15 天，到 {expiry}。之後{PRICE_TEXT}。\n"
             "管理員先輸入 `/說明` 看指令，再設定迎賓頻道與紀錄頻道。"
         )
 
@@ -769,45 +849,55 @@ async def help_cmd(interaction: discord.Interaction) -> None:
         "`/等級查詢` `/等級排行` `/簽到` `/錢包` `/商店列表` `/商店購買`\n"
         "`/投票開始` `/組隊開團`\n\n"
         "**試用與開版**\n"
-        "`/試用狀態` 看剩幾天；`/開版啟用` 輸入開版碼後一直使用\n\n"
+        "`/試用狀態` 看到期日；`/開版啟用` 輸入序號續費（月費199/季費499/年費1699/買斷2999）\n\n"
         "防詐會自動刪除釣魚連結，管理員不受影響。"
     )
     embed.set_footer(text=BRAND)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-@bot.tree.command(name="試用狀態", description="查看試用天數與開版狀態")
+@bot.tree.command(name="試用狀態", description="查看到期日與方案狀態")
 async def trial_status(interaction: discord.Interaction) -> None:
     if interaction.guild is None:
         await interaction.response.send_message("只能在伺服器裡用。", ephemeral=True)
         return
     row = ensure_guild(interaction.guild.id)
-    if row["activated"]:
-        text = "✅ 已開版，可一直使用全部功能。"
+    if is_lifetime(row):
+        text = "✅ 買斷版，可一直使用全部功能，沒有到期日。"
+    elif row["activated"] and paid_expiry(row) is not None:
+        exp = paid_expiry(row).astimezone(TAIPEI).strftime("%Y-%m-%d %H:%M")
+        label = PLANS[normalize_plan(row["plan"] or "lifetime")]["label"] if row["plan"] else "付費"
+        if is_active(row):
+            text = f"✅ {label}使用中，還剩約 {trial_days_left(row)} 天（到期日 {exp}）。\n到期前輸入新序號可往後累加，不會吃掉剩餘天數。"
+        else:
+            text = f"⏰ {label}已到期（到期日 {exp}），功能暫停。\n續費：{PRICE_TEXT}，取得序號後輸入 `/開版啟用`。"
     elif is_active(row):
         expiry = trial_expiry(row).astimezone(TAIPEI).strftime("%Y-%m-%d %H:%M")
-        text = f"🆓 免費試用中，還剩約 {trial_days_left(row)} 天（到 {expiry}）。\n開版後就能一直使用，管理員輸入 `/開版啟用`。"
+        text = f"🆓 免費試用中，還剩約 {trial_days_left(row)} 天（到期日 {expiry}）。\n之後{PRICE_TEXT}，管理員輸入 `/開版啟用`。"
     else:
-        text = "⏰ 試用已到期，功能暫停。請聯絡火焰出品取得開版碼，再輸入 `/開版啟用`。"
+        text = f"⏰ 試用已到期，功能暫停。\n續費：{PRICE_TEXT}，取得序號後輸入 `/開版啟用`。"
     await interaction.response.send_message(text, ephemeral=True)
 
 
-@bot.tree.command(name="開版啟用", description="輸入開版碼，啟用後一直使用（管理員）")
-@app_commands.describe(開版碼="購買開版後取得的啟用碼")
+@bot.tree.command(name="開版啟用", description="輸入序號啟用或續費（管理員）")
+@app_commands.describe(開版碼="月費/季費/年費/買斷序號")
 @app_commands.checks.has_permissions(administrator=True)
 async def activate(interaction: discord.Interaction, 開版碼: str) -> None:
     if interaction.guild is None:
         await interaction.response.send_message("只能在伺服器裡用。", ephemeral=True)
         return
     result = redeem_serial(開版碼, interaction.guild.id)
-    if result != "ok":
-        msg = {"used":"這組序號已經被使用過了，一組只能開一個伺服器。","revoked":"這組序號已作廢，請聯絡火焰出品。","notfound":"序號不正確，請檢查有沒有打錯。"}[result]
+    if result["status"] != "ok":
+        msg = {"used":"這組序號已經被使用過了，一組只能開一個伺服器。","revoked":"這組序號已作廢，請聯絡火焰出品。","notfound":"序號不正確，請檢查有沒有打錯。"}[result["status"]]
         await interaction.response.send_message(msg, ephemeral=True)
         return
-    update_guild(interaction.guild.id, activated=1, expired_notified=0)
-    await interaction.response.send_message(
-        "🎉 開版成功！這個伺服器可一直使用火焰 DC 機器人全部功能。"
-    )
+    label = PLANS[result["plan"]]["label"]
+    if result["paid_until"] is None:
+        text = "🎉 買斷啟用成功！這個伺服器可一直使用火焰 DC 機器人全部功能，沒有到期日。"
+    else:
+        exp = datetime.fromisoformat(result["paid_until"]).astimezone(TAIPEI).strftime("%Y-%m-%d %H:%M")
+        text = f"🎉 {label}啟用成功（+{result['days']}天）！到期日 {exp}，可用 `/試用狀態` 查看。到期前輸入新序號可往後累加。"
+    await interaction.response.send_message(text)
 
 
 # ---------------------------------------------------------------- 指令：迎賓 / 防詐設定
@@ -1816,9 +1906,7 @@ async def background_loop() -> None:
     if hhmm != "20:00":
         return
     with db() as conn:
-        guild_rows = conn.execute(
-            "SELECT * FROM guilds WHERE activated = 0"
-        ).fetchall()
+        guild_rows = conn.execute("SELECT * FROM guilds").fetchall()
     for row in guild_rows:
         guild = bot.get_guild(row["guild_id"])
         if guild is None:
@@ -1830,17 +1918,19 @@ async def background_loop() -> None:
             channel = guild.system_channel
         if channel is None:
             continue
+        if is_lifetime(row):
+            continue
         if is_active(row):
             if trial_days_left(row) <= 3 and row["trial_reminded_date"] != today:
                 await channel.send(
-                    f"🔥 火焰 DC 機器人試用還剩約 {trial_days_left(row)} 天。"
-                    "開版後就能一直使用，管理員輸入 `/開版啟用`。"
+                    f"🔥 火焰 DC 機器人還剩約 {trial_days_left(row)} 天到期。"
+                    f"續費：{PRICE_TEXT}，管理員輸入 `/開版啟用` 可往後累加。"
                 )
                 update_guild(row["guild_id"], trial_reminded_date=today)
         elif not row["expired_notified"]:
             await channel.send(
-                "🔥 15 天免費試用已到期，功能已暫停（設定保留 30 天）。"
-                "請聯絡火焰出品取得開版碼，再由管理員輸入 `/開版啟用`。"
+                "🔥 使用期限已到期，功能已暫停（設定保留）。"
+                f"續費：{PRICE_TEXT}，取得序號後管理員輸入 `/開版啟用` 立刻恢復。"
             )
             update_guild(row["guild_id"], expired_notified=1)
 
@@ -1884,7 +1974,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path=self.path.split("?",1)[0]
         if path in ("/","/healthz"):
-            self._send(200,{"ok":True,"service":"flame-dc-bot","bot_ready":bot.is_ready()}); return
+            self._send(200,{"ok":True,"service":"flame-dc-bot","bot_ready":bot.is_ready(),"plans":{k:{"label":v["label"],"days":v["days"],"price":v["price"]} for k,v in PLANS.items()}}); return
         if path=="/api/serials":
             if not self._admin_ok(): self._send(401,{"ok":False,"error":"管理金鑰不正確"}); return
             self._send(200,{"ok":True,"serials":list_serials()}); return
@@ -1896,8 +1986,15 @@ class _HealthHandler(BaseHTTPRequestHandler):
         if not self._admin_ok(): self._send(401,{"ok":False,"error":"管理金鑰不正確"}); return
         data=self._body()
         if path=="/api/serials":
-            codes=generate_serials(data.get("count",1),str(data.get("note","")))
-            self._send(200,{"ok":True,"codes":codes,"warning":"序號只顯示這一次，請立刻複製保存"})
+            try:
+                plan=normalize_plan(data.get("plan","lifetime"))
+            except ValueError as e:
+                self._send(400,{"ok":False,"error":str(e)}); return
+            codes=generate_serials(data.get("count",1),str(data.get("note","")),plan)
+            info=PLANS[plan]
+            self._send(200,{"ok":True,"codes":codes,"plan":plan,"plan_label":info["label"],
+                "days":info["days"],"price":info["price"],
+                "warning":"序號只顯示這一次，請立刻複製保存"})
         else:
             ok=revoke_serial(int(data.get("id",0)))
             self._send(200 if ok else 400,{"ok":ok,"error":None if ok else "找不到或已使用，不能作廢"})
