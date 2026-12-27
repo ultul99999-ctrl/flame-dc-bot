@@ -460,17 +460,108 @@ async def on_ready() -> None:
     print(f"🔥 {bot.user} 已上線，服務 {len(bot.guilds)} 個伺服器")
 
 
+def _format_taipei(dt: datetime) -> str:
+    return dt.astimezone(TAIPEI).strftime("%Y年%m月%d日 %H:%M")
+
+
+def build_owner_welcome_message(
+    guild_name: str, owner_mention: str, bot_role_name: str, row
+) -> str:
+    """機器人被邀請進伺服器時，私訊服主的歡迎與設定說明。"""
+    safe_guild = discord.utils.escape_markdown(str(guild_name))
+    safe_role = discord.utils.escape_markdown(str(bot_role_name))
+    if is_lifetime(row):
+        status = "這個伺服器已是買斷永久啟用，不用到期續費。"
+    elif row["activated"] and paid_expiry(row) is not None and is_active(row):
+        status = (
+            f"目前方案可用到 {_format_taipei(paid_expiry(row))}（台灣時間）。"
+            "到期前輸入新序號可往後累加，不會吃掉剩餘天數。"
+        )
+    elif is_active(row):
+        status = (
+            f"你可以免費試用 15 天，到期時間是 {_format_taipei(trial_expiry(row))}（台灣時間）。"
+            "到期前可用 `/試用狀態` 查看剩餘時間；要繼續使用，請取得序號後由管理員輸入 `/開版啟用`。"
+            "到期後功能會暫停、設定會保留，續費後不用重設。"
+        )
+    else:
+        status = (
+            "這個伺服器的試用／付費期限已到期，功能目前暫停、設定仍保留。"
+            "取得序號後由管理員輸入 `/開版啟用`，就能立刻恢復。"
+        )
+    return (
+        f"👋 {owner_mention} 歡迎邀請火焰 DC 機器人加入「{safe_guild}」！\n"
+        f"{status}\n"
+        f"方案：{PRICE_TEXT}。\n\n"
+        "🔧 開始使用前請先做一個設定：\n"
+        f"到「伺服器設定 → 身分組」，把「{safe_role}」拖到管理員身分組下方、"
+        "其他要管理的身分組上方。\n"
+        "Discord 不允許機器人自己移動身分組，這一步要服主或管理員手動拖曳；"
+        "沒有調整的話，迎賓自動身分組與身分組領取會無法發放。\n\n"
+        "設定好後請輸入 `/機器人檢查` 確認權限與身分組位置；"
+        "所有設定指令只有具備「管理伺服器」權限的成員看得到。\n"
+        "也可以輸入 `/說明` 看全部指令、`/試用狀態` 看到期日。"
+    )
+
+
+async def send_owner_welcome_dm(guild: discord.Guild, row) -> bool:
+    """私訊服主歡迎訊息；服主關閉陌生私訊等情況回 False，讓頻道訊息補提醒。"""
+    owner = guild.owner
+    if owner is None:
+        try:
+            owner = await guild.fetch_member(guild.owner_id)
+        except discord.HTTPException:
+            try:
+                owner = await bot.fetch_user(guild.owner_id)
+            except discord.HTTPException:
+                owner = None
+    if owner is None or owner.bot:
+        print(f"服主歡迎私訊未送出（找不到服主）：guild={guild.id}", flush=True)
+        return False
+    role_name = "火焰DC機器人"
+    if guild.me is not None and guild.me.top_role is not None:
+        role_name = guild.me.top_role.name
+    elif bot.user is not None:
+        role_name = bot.user.name
+    try:
+        await owner.send(
+            build_owner_welcome_message(guild.name, owner.mention, role_name, row)
+        )
+    except discord.HTTPException:
+        print(f"服主歡迎私訊未送出（可能關閉陌生私訊）：guild={guild.id}", flush=True)
+        return False
+    print(f"服主歡迎私訊已送出：guild={guild.id}", flush=True)
+    return True
+
+
 @bot.event
 async def on_guild_join(guild: discord.Guild) -> None:
     row = ensure_guild(guild.id)
+    dm_sent = await send_owner_welcome_dm(guild, row)
     channel = guild.system_channel
-    if channel and channel.permissions_for(guild.me).send_messages:
-        expiry = trial_expiry(row).astimezone(TAIPEI).strftime("%Y-%m-%d")
-        await channel.send(
-            f"🔥 感謝邀請火焰 DC 機器人（{BRAND}）！\n"
-            f"免費試用 15 天，到 {expiry}。之後{PRICE_TEXT}。\n"
-            "管理員先輸入 `/說明` 看指令，再設定迎賓頻道與紀錄頻道。"
-        )
+    if channel and guild.me and channel.permissions_for(guild.me).send_messages:
+        if is_lifetime(row):
+            status = "這個伺服器已是買斷永久啟用。"
+        elif is_active(row):
+            expiry = _format_taipei(effective_expiry(row))
+            status = f"可用到 {expiry}（台灣時間）。之後{PRICE_TEXT}。"
+        else:
+            status = f"使用期限已到期，功能暫停。續費：{PRICE_TEXT}。"
+        fallback = ""
+        if not dm_sent:
+            fallback = (
+                f"\n<@{guild.owner_id}> 歡迎私訊沒送出（可能關閉陌生私訊），"
+                "請先到「伺服器設定 → 身分組」把機器人身分組拖到管理員下方、"
+                "其他要管理的身分組上方，再輸入 `/機器人檢查` 確認。"
+            )
+        try:
+            await channel.send(
+                f"🔥 感謝邀請火焰 DC 機器人（{BRAND}）！\n"
+                f"{status}\n"
+                "管理員先輸入 `/說明` 看指令，再設定迎賓頻道與紀錄頻道。"
+                f"{fallback}"
+            )
+        except discord.HTTPException:
+            print(f"加入伺服器頻道歡迎訊息未送出：guild={guild.id}", flush=True)
 
 
 
@@ -1974,7 +2065,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path=self.path.split("?",1)[0]
         if path in ("/","/healthz"):
-            self._send(200,{"ok":True,"service":"flame-dc-bot","bot_ready":bot.is_ready(),"plans":{k:{"label":v["label"],"days":v["days"],"price":v["price"]} for k,v in PLANS.items()}}); return
+            self._send(200,{"ok":True,"service":"flame-dc-bot","bot_ready":bot.is_ready(),"features":{"owner_welcome_dm":True},"plans":{k:{"label":v["label"],"days":v["days"],"price":v["price"]} for k,v in PLANS.items()}}); return
         if path=="/api/serials":
             if not self._admin_ok(): self._send(401,{"ok":False,"error":"管理金鑰不正確"}); return
             self._send(200,{"ok":True,"serials":list_serials()}); return
