@@ -2043,6 +2043,8 @@ async def on_app_command_error(
 # ---------------------------------------------------------------- 健康檢查
 # Render 免費 Web Service 需要綁定 PORT 並回應 HTTP，否則會被判定部署失敗。
 # 這裡只回固定狀態，不洩漏金鑰或伺服器資料。
+ADMIN_HTML="""<!doctype html><html lang=zh-Hant><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>火焰DC序號後台</title><style>body{font-family:sans-serif;background:#111;color:#eee;max-width:720px;margin:auto;padding:20px}input,button{font-size:18px;padding:12px;margin:6px 0;width:100%;box-sizing:border-box}button{background:#f59e0b;border:0;border-radius:10px;font-weight:bold}.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}.card{background:#222;padding:16px;border-radius:14px;margin:14px 0}small{color:#bbb}</style></head><body><h1>🔥 火焰DC序號後台</h1><p>輸入金鑰後才能產生、查詢、作廢。</p><input id=key type=password placeholder=管理金鑰><div class=row><button onclick=gen('monthly')>月費序號</button><button onclick=gen('quarterly')>季費序號</button><button onclick=gen('yearly')>年費序號</button><button onclick=gen('lifetime')>買斷序號</button></div><div class=card><b>產生的序號</b><input id=code readonly placeholder=還沒產生><button onclick=copyCode()>一鍵複製</button><div id=msg></div></div><button onclick=listSerials()>查詢序號</button><div id=list></div><script>const H=()=>({'Content-Type':'application/json','X-Admin-Key':key.value});async function gen(plan){let r=await fetch('/api/serials',{method:'POST',headers:H(),body:JSON.stringify({plan,count:1})});let d=await r.json();if(!d.ok){msg.textContent=d.error||'失敗';return}code.value=d.codes[0];msg.textContent=d.plan_label+'，請立刻複製保存';listSerials()}async function copyCode(){if(!code.value)return;await navigator.clipboard.writeText(code.value);msg.textContent='已複製'}async function listSerials(){let r=await fetch('/api/serials',{headers:H()});let d=await r.json();if(!d.ok){list.innerHTML='<p>'+(d.error||'失敗')+'</p>';return}list.innerHTML=d.serials.map(x=>{let st=x.revoked?'已作廢':x.used_guild_id?'已使用':'未使用';let exp=x.plan=='lifetime'?'永久有效':(x.days+'天');return '<div class=card>尾碼 '+x.code_hint+'<br>種類：'+x.plan+'<br>狀態：'+st+'<br>期限：'+exp+(x.revoked||x.used_guild_id?'':'<button onclick=revoke('+x.id+')>作廢</button>')+'</div>'}).join('')||'<p>目前沒有序號</p>'}async function revoke(id){if(!confirm('確定要作廢這組序號嗎？'))return;let r=await fetch('/api/serials/revoke',{method:'POST',headers:H(),body:JSON.stringify({id})});let d=await r.json();alert(d.ok?'已作廢':d.error);listSerials()}</script></body></html>"""
+
 class _HealthHandler(BaseHTTPRequestHandler):
     def _send(self, status, obj):
         body=json.dumps(obj,ensure_ascii=False).encode("utf-8")
@@ -2064,6 +2066,8 @@ class _HealthHandler(BaseHTTPRequestHandler):
         except Exception: return {}
     def do_GET(self):
         path=self.path.split("?",1)[0]
+        if path=="/admin":
+            body=ADMIN_HTML.encode("utf-8"); self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body); return
         if path in ("/","/healthz"):
             self._send(200,{"ok":True,"service":"flame-dc-bot","bot_ready":bot.is_ready(),"features":{"owner_welcome_dm":True},"plans":{k:{"label":v["label"],"days":v["days"],"price":v["price"]} for k,v in PLANS.items()}}); return
         if path=="/api/serials":
